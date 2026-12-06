@@ -5,6 +5,7 @@ import joblib
 import re
 import os
 import tempfile
+import subprocess
 import nltk
 from nltk.corpus import stopwords
 from docx import Document
@@ -31,6 +32,7 @@ def load_stopwords():
 
 @st.cache_resource
 def load_artifacts():
+    # Make sure resume_model.pkl and tfidf_vectorizer.pkl are in the same folder as this script
     model = joblib.load("resume_model.pkl")
     vectorizer = joblib.load("tfidf_vectorizer.pkl")
     return model, vectorizer
@@ -50,7 +52,6 @@ def clean_text(t):
 
 def extract_binary_strings(file_bytes):
     """Pure-Python fallback for legacy .doc / RTF files when MS Word COM fails."""
-    # Extract UTF-16LE strings (standard in MS Word .doc binary streams) and ASCII strings
     utf16_chunks = re.findall(b"(?:[\x20-\x7e]\x00){4,}", file_bytes)
     utf16_text = " ".join(c.decode("utf-16le", errors="ignore") for c in utf16_chunks)
 
@@ -58,45 +59,9 @@ def extract_binary_strings(file_bytes):
     ascii_text = " ".join(c.decode("ascii", errors="ignore") for c in ascii_chunks)
 
     combined = utf16_text if len(utf16_text) > 200 else ascii_text
-    # Filter out internal OLE/Word metadata tokens
     noise = {"microsoft", "word", "document", "normal", "heading", "default", "paragraph", "font", "times", "roman", "calibri", "arial"}
     words = [w for w in combined.split() if w.lower() not in noise]
     return " ".join(words)
-
-def read_with_word_com(file_bytes, suffix):
-    """Uses local MS Word COM on Windows with dialogs/alerts suppressed."""
-    import pythoncom
-    import win32com.client
-    pythoncom.CoInitialize()
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(file_bytes)
-        tmp_path = tmp.name
-    word = None
-    try:
-        word = win32com.client.DispatchEx("Word.Application")
-        word.Visible = False
-        word.DisplayAlerts = 0  # wdAlertsNone: prevents Protected View / repair popups from hanging
-        doc = word.Documents.Open(
-            os.path.abspath(tmp_path),
-            ConfirmConversions=False,
-            ReadOnly=True,
-            AddToRecentFiles=False,
-            NoEncodingDialog=True
-        )
-        text = doc.Content.Text
-        doc.Close(False)
-        return text
-    finally:
-        if word:
-            try:
-                word.Quit()
-            except Exception:
-                pass
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
 
 def extract_text(uploaded_file):
     ext = uploaded_file.name.lower().rsplit(".", 1)[-1]
@@ -116,18 +81,23 @@ def extract_text(uploaded_file):
         except Exception:
             pass
         # Fallback if .docx is actually a renamed .doc/RTF or corrupted XML
-        try:
-            return read_with_word_com(file_bytes, ".docx")
-        except Exception:
-            return extract_binary_strings(file_bytes)
+        return extract_binary_strings(file_bytes)
 
     elif ext == "doc":
+        # Cloud-safe Linux extraction using antiword
         try:
-            text = read_with_word_com(file_bytes, ".doc")
-            if text and text.strip():
-                return text
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".doc") as tmp:
+                tmp.write(file_bytes)
+                tmp_path = tmp.name
+            
+            result = subprocess.run(["antiword", tmp_path], capture_output=True, text=True)
+            os.remove(tmp_path)
+            
+            if result.stdout and result.stdout.strip():
+                return result.stdout.strip()
         except Exception:
             pass
+        # Ultimate fallback
         return extract_binary_strings(file_bytes)
 
     elif ext == "pdf":
@@ -168,7 +138,9 @@ with st.sidebar:
 
 # --- Main Header ---
 st.title("📄 Automated Resume Classification System")
-st.markdown("Upload one or multiple candidate resumes to automatically categorize roles, inspect confidence scores, and export screening reports.")
+st.markdown(
+    "Upload one or multiple candidate resumes to automatically categorize roles, inspect confidence scores, and export screening reports."
+)
 
 uploaded_files = st.file_uploader(
     "Drag and drop resumes here",
