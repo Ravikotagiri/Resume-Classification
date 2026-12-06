@@ -1,8 +1,0 @@
-streamlit
-pandas
-numpy
-joblib
-scikit-learn
-nltk
-python-docx
-pypdf
